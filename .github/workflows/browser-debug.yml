@@ -1,0 +1,67 @@
+name: Browser fix — debug APK
+
+# Builds the debug app (ai.antidev, "AntiGem Dev", installs next to the release one) with the browser patch:
+# downloads through DownloadManager, fullscreen page video and camera/microphone for pages.
+# Only a test build: no release keystore and no GitHub Release, just the APK as an artifact.
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - standalone
+    paths:
+      - 'app/src/main/java/ai/antigem/ui/browser/**'
+      - 'app/src/main/java/ai/antigem/MainActivity.kt'
+      - 'app/src/main/assets/i18n/en.json'
+      - '.github/workflows/browser-debug.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      # am.apk is built from the submodule for ai.antidev; nothing else is needed here
+      - name: Fetch the termux-am submodule
+        run: git submodule update --init --depth 1 termux-am
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      # the Linux bridge that ships inside the app (agy_ide_bridge)
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: 'agy_ide_bridge/go.mod'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      # Debug builds are their own app (ai.antidev). The chroot bridge and the Network Interceptor engine are left
+      # out: this APK is only to test the browser, and both are built from folders next to the repo.
+      - name: Build debug APK (arm64)
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:assembleDebug -Pabi=arm64 -Pchroot=false -Pnetcap=download --stacktrace
+
+      - name: Collect the APK
+        run: |
+          mkdir -p output
+          find app/build/outputs/apk -name '*.apk' -exec cp {} output/ \;
+          ls -lh output
+
+      - name: Upload the APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: antigem-browser-fix-debug
+          path: output/*.apk
+          if-no-files-found: error
+          retention-days: 14
