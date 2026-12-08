@@ -186,6 +186,9 @@ fun BrowserScreen(
     val activeTab = tabs.find { it.id == activeTabId } ?: tabs.firstOrNull()
     val isHomePage = activeTab == null || activeTab.url.isBlank() || activeTab.url == "about:blank"
 
+    // A video playing fullscreen belongs to the tab it started in: another tab shows the page, not that video
+    LaunchedEffect(activeTabId) { sessionManager.exitFullscreen() }
+
     // When on home page or tab overview or address focused, always show controls
     LaunchedEffect(isHomePage, showTabOverview, isAddressFocused) {
         if (isHomePage || showTabOverview || isAddressFocused) {
@@ -258,11 +261,14 @@ fun BrowserScreen(
     }
 
     // Back button behavior:
+    // If a page video is fullscreen -> leave fullscreen.
     // If address bar is focused -> clear focus.
     // If tab overview is shown -> dismiss overview.
     // If active tab WebView has history -> navigate back in history.
     BackHandler(enabled = isVisible) {
-        if (isAddressFocused) {
+        if (sessionManager.isFullscreen) {
+            sessionManager.exitFullscreen()
+        } else if (isAddressFocused) {
             isAddressFocused = false
             focusManager.clearFocus(force = true)
             keyboardController?.hide()

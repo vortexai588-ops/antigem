@@ -72,6 +72,12 @@ class MainActivity : ComponentActivity() {
     // The first finger of a two-finger tap was lifted: the page got a cancel, the rest of this touch is kept from it
     private var twoFingerTapSwallowing = false
 
+    // Android's answer to a camera/microphone prompt the browser asked for (a page that wants the camera or the mic)
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        ai.antigem.ui.browser.BrowserSessionManager.instance.onAndroidPermissionResult(requestCode, grantResults)
+    }
+
     override fun dispatchTouchEvent(ev: android.view.MotionEvent): Boolean {
         if (ev.actionMasked == android.view.MotionEvent.ACTION_DOWN) twoFingerTapSwallowing = false
         val tap = twoFingerTapDetector.onTouch(ev)

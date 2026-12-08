@@ -2,6 +2,7 @@ package ai.antigem.ui.browser
 
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.DownloadManager
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.MutableContextWrapper
@@ -11,6 +12,7 @@ import android.graphics.Color
 import android.graphics.Rect
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -27,6 +29,7 @@ import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
 import android.webkit.*
+import android.widget.Toast
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -285,6 +288,19 @@ class BrowserSessionManager private constructor() {
 
     /** Asks before a page opens another app (item 36). */
     private val confirmScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Main)
+
+    /** A page video playing fullscreen: the view laid over the Activity, and the page's own end-of-fullscreen callback. */
+    private var fullscreenView: View? = null
+    private var fullscreenCallback: WebChromeClient.CustomViewCallback? = null
+    private var fullscreenActivity: Activity? = null
+
+    /** True while a page video fills the screen. The Back button leaves it first (see [exitFullscreen]). */
+    var isFullscreen by mutableStateOf(false)
+        private set
+
+    /** Android permission requests started here, answered by MainActivity's onRequestPermissionsResult. */
+    private val permissionResults = ConcurrentHashMap<Int, (Boolean) -> Unit>()
+    private var nextPermissionRequest = 4200
 
     companion object {
         private const val TAG = "BrowserSessionManager"
@@ -1061,6 +1077,11 @@ class BrowserSessionManager private constructor() {
                 CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
             }
 
+            // A download link in the page: DownloadManager saves it into Downloads, with the page's cookies.
+            setDownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
+                downloadFile(context, url, userAgent, contentDisposition, mimeType)
+            }
+
             webViewClient = object : WebViewClient() {
                 override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                     tab.clearError()
@@ -1333,6 +1354,32 @@ class BrowserSessionManager private constructor() {
                 override fun onReceivedTitle(view: WebView?, title: String?) {
                     if (!title.isNullOrBlank()) tab.title = title
                 }
+
+                // Camera and microphone for a page (a video call, a recorder): Android's own permission, then the page's.
+                override fun onPermissionRequest(request: PermissionRequest?) {
+                    if (request == null) return
+                    val activity = activityOrNull(screenContext.baseContext) ?: return request.deny()
+                    val androidPermissions = request.resources.mapNotNull {
+                        when (it) {
+                            PermissionRequest.RESOURCE_VIDEO_CAPTURE -> android.Manifest.permission.CAMERA
+                            PermissionRequest.RESOURCE_AUDIO_CAPTURE -> android.Manifest.permission.RECORD_AUDIO
+                            else -> null
+                        }
+                    }
+                    // A resource with no Android permission behind it (protected media, …): the page decides
+                    if (androidPermissions.size != request.resources.size) return request.deny()
+                    askForPermissions(activity, androidPermissions) { granted ->
+                        if (granted) request.grant(request.resources) else request.deny()
+                    }
+                }
+
+                // A page video asked to fill the screen (YouTube, a course site, a player with its own fullscreen button)
+                override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
+                    if (view == null || callback == null) return
+                    showFullscreen(view, callback)
+                }
+
+                override fun onHideCustomView() = exitFullscreen()
 
                 // window.open / target=_blank: open a real tab that keeps window.opener, like Chrome.
                 // Popups without a user gesture are blocked, as Chrome does.
@@ -1894,6 +1941,109 @@ class BrowserSessionManager private constructor() {
         context = view.rootView.context
         while (context is ContextWrapper && context !is Activity) context = context.baseContext
         return context as? Activity
+    }
+
+    // ---- Downloads ------------------------------------------------------------------------------------------------
+
+    /**
+     * A file link in a page: DownloadManager downloads it into Downloads, with the page's cookies so a link that only
+     * works while signed in still works. "blob:" and "data:" links are built by the page's own script in memory, which
+     * DownloadManager cannot fetch.
+     */
+    private fun downloadFile(context: Context, url: String, userAgent: String?, contentDisposition: String?, mimeType: String?) {
+        val activity = activityOrNull(context) ?: return
+        if (!url.startsWith("http://") && !url.startsWith("https://")) {
+            Toast.makeText(activity, L.browser.sessionManager.thisDownloadCannotBeSaved, Toast.LENGTH_SHORT).show()
+            return
+        }
+        askForPermissions(activity, listOf(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)) { granted ->
+            if (!granted) return@askForPermissions
+            try {
+                val name = URLUtil.guessFileName(url, contentDisposition, mimeType)
+                val request = DownloadManager.Request(Uri.parse(url)).apply {
+                    setTitle(name)
+                    setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                    setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, name)
+                    if (!mimeType.isNullOrBlank() && mimeType != "null") setMimeType(mimeType)
+                    if (!userAgent.isNullOrBlank()) addRequestHeader("User-Agent", userAgent)
+                    CookieManager.getInstance().getCookie(url)?.takeIf { it.isNotBlank() }
+                        ?.let { addRequestHeader("Cookie", it) }
+                }
+                (activity.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager).enqueue(request)
+                Toast.makeText(activity, L.browser.sessionManager.downloadStarted, Toast.LENGTH_SHORT).show()
+            } catch (e: Exception) {
+                Log.w(TAG, "Download of $url failed", e)
+                Toast.makeText(activity, L.browser.sessionManager.downloadFailed, Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    // ---- Fullscreen video -----------------------------------------------------------------------------------------
+
+    private fun showFullscreen(video: View, callback: WebChromeClient.CustomViewCallback) {
+        val activity = activityOrNull(video.context)
+        val decor = activity?.window?.decorView as? ViewGroup
+        if (activity == null || decor == null || fullscreenView != null) {
+            runCatching { callback.onCustomViewHidden() }
+            return
+        }
+        video.setBackgroundColor(Color.BLACK)
+        decor.addView(video, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        fullscreenView = video
+        fullscreenCallback = callback
+        fullscreenActivity = activity
+        activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        androidx.core.view.WindowCompat.getInsetsController(activity.window, decor).apply {
+            systemBarsBehavior = androidx.core.view.WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            hide(androidx.core.view.WindowInsetsCompat.Type.systemBars())
+        }
+        isFullscreen = true
+    }
+
+    /** Leaves a page video's fullscreen; the page is told too, so its own player leaves fullscreen. */
+    fun exitFullscreen() {
+        val video = fullscreenView ?: return
+        val activity = fullscreenActivity
+        val callback = fullscreenCallback
+        fullscreenView = null
+        fullscreenCallback = null
+        fullscreenActivity = null
+        isFullscreen = false
+        if (activity != null) {
+            (video.parent as? ViewGroup)?.removeView(video)
+            activity.window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            androidx.core.view.WindowCompat.getInsetsController(activity.window, activity.window.decorView)
+                .show(androidx.core.view.WindowInsetsCompat.Type.systemBars())
+        }
+        runCatching { callback?.onCustomViewHidden() }
+    }
+
+    // ---- Android runtime permissions ------------------------------------------------------------------------------
+
+    /**
+     * Asks for [permissions] (skipping the ones already granted) and calls [onResult] once on the main thread with
+     * true when all of them are granted. MainActivity hands the answer to [onAndroidPermissionResult].
+     */
+    private fun askForPermissions(activity: Activity, permissions: List<String>, onResult: (Boolean) -> Unit) {
+        val missing = permissions.filter { activity.checkSelfPermission(it) != android.content.pm.PackageManager.PERMISSION_GRANTED }
+        if (missing.isEmpty()) {
+            onResult(true)
+            return
+        }
+        val code = nextPermissionRequest++
+        permissionResults[code] = onResult
+        try {
+            activity.requestPermissions(missing.toTypedArray(), code)
+        } catch (e: Exception) {
+            Log.w(TAG, "Permission request failed", e)
+            permissionResults.remove(code)?.invoke(false)
+        }
+    }
+
+    /** From MainActivity's onRequestPermissionsResult: answers the permission requests the browser started. */
+    fun onAndroidPermissionResult(requestCode: Int, grantResults: IntArray) {
+        val callback = permissionResults.remove(requestCode) ?: return
+        callback(grantResults.isNotEmpty() && grantResults.all { it == android.content.pm.PackageManager.PERMISSION_GRANTED })
     }
 
     /**
