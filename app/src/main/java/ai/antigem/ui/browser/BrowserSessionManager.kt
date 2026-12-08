@@ -302,6 +302,23 @@ class BrowserSessionManager private constructor() {
     private val permissionResults = ConcurrentHashMap<Int, (Boolean) -> Unit>()
     private var nextPermissionRequest = 4200
 
+    /**
+     * Bumped when an agent opens a page: MainActivity shows the browser on [activeTabId]. A page only renders while
+     * its WebView is drawn, and a page that never gets frames (an agent working with the chat on screen) never finishes
+     * its own loading animations: Flow's loading overlay, for one, stays over the page for good.
+     */
+    var showBrowserRequest by mutableStateOf(0)
+        private set
+
+    fun requestShowBrowser(tabId: String) {
+        activeTabId = tabId
+        showBrowserRequest++
+    }
+
+    /** True while an agent (browser MCP or a plugin) is working on any tab. */
+    val agentWorking: Boolean
+        get() = tabs.any { it.aiBusy || BrowserAgentLock.isAgentActive(it) }
+
     companion object {
         private const val TAG = "BrowserSessionManager"
         val instance: BrowserSessionManager by lazy { BrowserSessionManager() }
