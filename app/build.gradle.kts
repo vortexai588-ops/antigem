@@ -194,6 +194,14 @@ android {
             keyAlias = "antigem"
             keyPassword = "123456"
         }
+        // A committed debug key: CI runners would otherwise make a fresh key per build, so each test APK could only
+        // be installed after uninstalling the previous one (losing its WebView logins and settings).
+        getByName("debug") {
+            storeFile = file("ci-debug.jks")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
     }
 
     // Local ports differ per app so they can all run side by side: the old com.termux build uses 1234/1235/8765,

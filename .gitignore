@@ -16,6 +16,8 @@ local.properties
 *.jks
 *.keystore
 release.jks
+# the throwaway debug key CI signs the test APK with (see app/build.gradle.kts)
+!app/ci-debug.jks
 
 # Go Daemon & Bridge Build Outputs
 server/bin/
