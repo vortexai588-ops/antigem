@@ -73,7 +73,7 @@ class MainActivity : ComponentActivity() {
     private var twoFingerTapSwallowing = false
 
     // Android's answer to a camera/microphone prompt the browser asked for (a page that wants the camera or the mic)
-    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         ai.antigem.ui.browser.BrowserSessionManager.instance.onAndroidPermissionResult(requestCode, grantResults)
     }
